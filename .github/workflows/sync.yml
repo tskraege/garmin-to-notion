@@ -106,25 +106,3 @@ jobs:
           try: main()
           except Exception as err: raise SystemExit('Sync failed: '+type(err).__name__+' (details hidden for privacy)')
           PY
-#!/bin/bash
-set -eu
-PY=""
-for p in python3.13 python3.12 python3; do
-  if "$p" -c 'import sys; assert sys.version_info >= (3,12)' 2>/dev/null; then PY=$p; break; fi
-done
-if [ -z "$PY" ]; then echo 'Install Python 3.13 from python.org, then run this again.'; exit 1; fi
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-"$PY" -m venv "$tmp/env"
-"$tmp/env/bin/pip" install -q garminconnect==0.3.23
-"$tmp/env/bin/python" - <<'PY'
-from garminconnect import Garmin
-import base64,getpass,subprocess,logging
-logging.disable(logging.CRITICAL)
-try:
-    g=Garmin(getpass.getpass('Garmin email (hidden): '),getpass.getpass('Garmin password (hidden): '),prompt_mfa=lambda:getpass.getpass('Garmin code: '))
-    g.login()
-    subprocess.run(['pbcopy'],input=base64.b64encode(g.client.dumps().encode()),check=True)
-except Exception as err: raise SystemExit('Sign-in failed: '+type(err).__name__)
-print('Session copied. Paste into TSK_SESSION only. Copy ordinary text afterward to clear clipboard.')
-PY
