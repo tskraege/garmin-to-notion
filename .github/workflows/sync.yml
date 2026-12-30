@@ -1,52 +1,130 @@
-name: Garmin to Notion Sync
-
+name: TSK Daily Sync
 on:
-  schedule:
-    - cron: '0 6 * * *'
   workflow_dispatch:
-
+    inputs:
+      mode:
+        description: Sync scope
+        type: choice
+        options: [preview, today, history]
+        default: preview
+  schedule:
+    - cron: '17 12,14,23 * * *'
+permissions: {}
+concurrency:
+  group: tsk-fitness
+  cancel-in-progress: false
 jobs:
-  sync:
-    runs-on: ubuntu-latest
+  daily:
+    if: github.repository == 'tskraege/garmin-to-notion' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Cache pip packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-
-      - name: Restore Garmin tokens
-        uses: actions/cache@v4
-        id: garmin-tokens
-        with:
-          path: ~/.garmin_tokens
-          key: garmin-tokens-${{ github.run_id }}
-          restore-keys: |
-            garmin-tokens-
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run sync
+      - run: |
+          python3 -m venv /tmp/tsk
+          /tmp/tsk/bin/pip install --quiet garminconnect==0.3.23
+      - name: Update daily rows
         env:
-          GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}
-          GARMIN_PASSWORD: ${{ secrets.GARMIN_PASSWORD }}
-          GARMIN_TOKENS: ${{ secrets.GARMIN_TOKENS }}
-          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
-          GARMIN_TOKENSTORE: ~/.garmin_tokens
-          TIMEZONE: ${{ vars.TIMEZONE || 'UTC' }}
-          GARMIN_DAYS_BACK: ${{ vars.GARMIN_DAYS_BACK || '30' }}
-          GARMIN_ACTIVITIES_FETCH_LIMIT: ${{ vars.GARMIN_ACTIVITIES_FETCH_LIMIT || '1000' }}
-          PYTHONPATH: src
-        run: python -m garmin_to_notion all
+          SESSION: ${{ secrets.TSK_SESSION }}
+          KEY: ${{ secrets.TSK_NOTION }}
+          TZNAME: ${{ vars.TIMEZONE || 'America/Indiana/Indianapolis' }}
+          DAYS: ${{ vars.GARMIN_DAYS_BACK || '90' }}
+          MODE: ${{ inputs.mode || 'daily' }}
+          ENABLE: ${{ vars.TSK_ENABLED }}
+        run: |
+          /tmp/tsk/bin/python - <<'PY'
+          import os, logging, datetime as dt, time, requests, json, base64, math
+          from zoneinfo import ZoneInfo
+          from garminconnect import Garmin
+          logging.disable(logging.CRITICAL)
+          e=os.environ
+          source='44638b35-c1c9-8183-8ec7-000ba5cfd0a0'
+          def notion(method,path,body):
+              time.sleep(.38)
+              r=requests.request(method,'https://api.notion.com/v1/'+path,
+                  headers={'Authorization':'Bearer '+e['KEY'],'Notion-Version':'2025-09-03'},
+                  json=body,timeout=30,allow_redirects=False)
+              if r.status_code not in (200,201):
+                  raise SystemExit('Notion HTTP '+str(r.status_code)+' — check access and field names')
+              return r.json()
+          def rows(obj):
+              return obj if isinstance(obj,list) else [obj] if isinstance(obj,dict) else []
+          def measurements(s,b,h,t,v,a):
+              sleep=b.get('dailySleepDTO') or {}
+              general=next((x.get('generic') for x in rows(v) if x.get('generic')), {}) 
+              ready=rows(t)
+              first=next((x for x in ready if x.get('inputContext')=='AFTER_WAKEUP'),ready[0] if ready else {})
+              m={'Steps':s.get('totalSteps'),'Resting HR':s.get('restingHeartRate'),
+                 'Body Battery high':s.get('bodyBatteryHighestValue'),'Stress':s.get('averageStressLevel'),
+                 'Sleep score':(((sleep.get('sleepScores') or {}).get('overall') or {}).get('value')),
+                 'HRV (ms)':(h.get('hrvSummary') or {}).get('lastNightAvg'),
+                 'Training readiness':first.get('score'),'VO2 max':general.get('vo2MaxValue')}
+              if sleep.get('sleepTimeSeconds'):
+                  m['Sleep (h)']=round(sleep['sleepTimeSeconds']/3600,2)
+              if a and all(isinstance(x.get('duration'),(int,float)) for x in a):
+                  m['Garmin minutes']=round(sum(x['duration'] for x in a)/60,1)
+              p={k:{'number':n} for k,n in m.items() if type(n) in (float,int) and math.isfinite(n) and n>=0}
+              if a:
+                  label=', '.join(str((x.get('activityType') or {}).get('typeKey') or 'Workout') for x in a)
+                  p['Garmin workouts']={'rich_text':[{'text':{'content':label[:1500]}}]}
+              return p
+          def save(day,p,preview):
+              found=notion('POST','data_sources/'+source+'/query',{'filter':{'property':'Date','date':{'equals':day}},'page_size':2})['results']
+              if len(found)>1:
+                  raise SystemExit('Multiple tracker rows on one date. Resolve duplicates before retrying.')
+              if preview or not p: return
+              if found:
+                  notion('PATCH','pages/'+found[0]['id'],{'properties':p})
+              else:
+                  notion('POST','pages',{'parent':{'type':'data_source_id','data_source_id':source},
+                      'properties':dict(p,Day={'title':[{'text':{'content':'Garmin · '+day}}]},Date={'date':{'start':day}})})
+          def main():
+              mode=e['MODE']
+              if mode=='daily' and e.get('ENABLE')!='yes': return
+              if not e.get('KEY') or not e.get('SESSION'): raise SystemExit('Missing TSK secrets')
+              today=dt.datetime.now(ZoneInfo(e['TZNAME'])).date()
+              count={'history':min(90,max(1,int(e['DAYS']))),'daily':2,'today':1,'preview':1}[mode]
+              g=Garmin()
+              g.login(base64.b64decode(e['SESSION']).decode())
+              failed=set()
+              def read(fn,*args):
+                  time.sleep(.65)
+                  try: return fn(*args) or {}
+                  except Exception as err:
+                      if 'TooMany' in type(err).__name__ or '429' in str(err): raise SystemExit('Garmin rate limit. Retry later.')
+                      failed.add(fn.__name__)
+                      return {}
+              total=0
+              for i in range(count):
+                  d=(today-dt.timedelta(days=i)).isoformat()
+                  p=measurements(read(g.get_stats,d),read(g.get_sleep_data,d),read(g.get_hrv_data,d),
+                      read(g.get_training_readiness,d),read(g.get_max_metrics,d),read(g.get_activities_by_date,d,d))
+                  save(d,p,mode=='preview')
+                  total+=bool(p)
+              if failed: print('Unavailable requests:',', '.join(sorted(failed)))
+              if not total: raise SystemExit('No data returned. Check watch sync and session.')
+              print('Preview OK. No writes.' if mode=='preview' else 'Sync complete.')
+          try: main()
+          except Exception as err: raise SystemExit('Sync failed: '+type(err).__name__+' (details hidden for privacy)')
+          PY
+#!/bin/bash
+set -eu
+PY=""
+for p in python3.13 python3.12 python3; do
+  if "$p" -c 'import sys; assert sys.version_info >= (3,12)' 2>/dev/null; then PY=$p; break; fi
+done
+if [ -z "$PY" ]; then echo 'Install Python 3.13 from python.org, then run this again.'; exit 1; fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+"$PY" -m venv "$tmp/env"
+"$tmp/env/bin/pip" install -q garminconnect==0.3.23
+"$tmp/env/bin/python" - <<'PY'
+from garminconnect import Garmin
+import base64,getpass,subprocess,logging
+logging.disable(logging.CRITICAL)
+try:
+    g=Garmin(getpass.getpass('Garmin email (hidden): '),getpass.getpass('Garmin password (hidden): '),prompt_mfa=lambda:getpass.getpass('Garmin code: '))
+    g.login()
+    subprocess.run(['pbcopy'],input=base64.b64encode(g.client.dumps().encode()),check=True)
+except Exception as err: raise SystemExit('Sign-in failed: '+type(err).__name__)
+print('Session copied. Paste into TSK_SESSION only. Copy ordinary text afterward to clear clipboard.')
+PY
