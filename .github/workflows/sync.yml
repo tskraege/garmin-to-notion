@@ -84,7 +84,21 @@ jobs:
               today=dt.datetime.now(ZoneInfo(e['TZNAME'])).date()
               count={'history':min(90,max(1,int(e['DAYS']))),'daily':2,'today':1,'preview':1}[mode]
               g=Garmin()
-              g.login(base64.b64decode(e['SESSION']).decode())
+              print("Checking Garmin session...")
+              try:
+                  token = ''.join(e['SESSION'].split())
+                  raw = base64.b64decode(token, validate=True).decode()
+                  data = json.loads(raw)
+                  if not data.get('di_token'):
+                      raise ValueError()
+              except Exception:
+                  raise SystemExit("ERROR: Garmin session format invalid")
+              print("Session format validated")
+              try:
+                  g.login(raw)
+              except Exception as err:
+                  raise SystemExit("Garmin login failed: " + type(err).__name__)
+              print("Garmin authentication successful")
               failed=set()
               def read(fn,*args):
                   time.sleep(.65)
