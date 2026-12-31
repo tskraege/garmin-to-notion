@@ -104,5 +104,5 @@ jobs:
               if not total: raise SystemExit('No data returned. Check watch sync and session.')
               print('Preview OK. No writes.' if mode=='preview' else 'Sync complete.')
           try: main()
-          except Exception as err: raise SystemExit('Sync failed: '+type(err).__name__+' (details hidden for privacy)')
+          except Exception as err: import traceback; raise SystemExit(type(err).__name__ + " at workflow lines " + str([f.lineno + 34 for f in traceback.extract_tb(err.__traceback__) if f.filename == "<stdin>"]))
           PY
